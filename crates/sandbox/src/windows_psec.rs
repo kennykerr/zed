@@ -4,7 +4,7 @@ use std::ffi::{CStr, OsStr, OsString, c_void};
 use std::os::windows::ffi::{OsStrExt as _, OsStringExt as _};
 use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock, PoisonError};
 
 use crate::{FsSetup, HostFilesystemLocation};
 
@@ -13,7 +13,8 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use flatbuffers::{FlatBufferBuilder, ForwardsUOffset, VOffsetT, Vector};
 use windows::Win32::Foundation::{
-    ERROR_ACCESS_DENIED, HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation, TRUE,
+    ERROR_ACCESS_DENIED, ERROR_INVALID_DRIVE, HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation,
+    TRUE,
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_LIST_DIRECTORY, FILE_NAME_NORMALIZED,
@@ -91,13 +92,23 @@ fn policy_paths(fs: &FsSetup) -> PolicyPaths {
     };
     let writable = paths(&fs.writable_paths);
     let protected = paths(&fs.protected_paths);
-    let denied = paths(&fs.paths_disallowing_reads);
+    let mut denied = paths(&fs.paths_disallowing_reads);
     let allowing = paths(&fs.paths_allowing_reads);
     let is_within = |path: &Path, ancestors: &[PathBuf]| {
         ancestors.iter().any(|ancestor| path.starts_with(ancestor))
     };
 
-    let roots = fixed_drive_roots();
+    let FixedDriveRoots {
+        supported: roots,
+        unsupported: unsupported_roots,
+    } = fixed_drive_roots();
+    let ungranted_unsupported_roots = unsupported_roots
+        .into_iter()
+        .filter(|root| {
+            !writable.iter().any(|path| path.starts_with(root))
+                && !allowing.iter().any(|path| path.starts_with(root))
+        })
+        .collect::<Vec<_>>();
     let mut read_write: Vec<PathBuf> = if fs.allow_fs_write {
         // A read-write grant on a volume root doesn't apply to anything inside it.
         roots
@@ -114,6 +125,7 @@ fn policy_paths(fs: &FsSetup) -> PolicyPaths {
         .chain(
             protected
                 .iter()
+                .filter(|path| !is_within(path, &ungranted_unsupported_roots))
                 .filter(|path| !matches!(path.try_exists(), Ok(false)))
                 .cloned(),
         )
@@ -133,6 +145,7 @@ fn policy_paths(fs: &FsSetup) -> PolicyPaths {
     let is_hidden = |path: &PathBuf| is_within(path, &denied) && !is_within(path, &allowing);
     read_write.retain(|path| !is_hidden(path));
     read_only.retain(|path| !is_hidden(path));
+    denied.retain(|path| !is_within(path, &ungranted_unsupported_roots));
     PolicyPaths {
         read_write,
         read_only,
@@ -326,6 +339,10 @@ pub fn run_launcher_if_invoked() {
 
 /// Run the command after `<launcher> <flag> <spec> ` under the encoded spec.
 fn run_launcher(command_line: &str) -> Result<u32> {
+    run_launcher_in(command_line, None)
+}
+
+fn run_launcher_in(command_line: &str, current_directory: Option<&Path>) -> Result<u32> {
     let (_, rest) = command_line
         .split_once(LAUNCHER_FLAG)
         .context("missing launcher flag")?;
@@ -437,6 +454,16 @@ fn run_launcher(command_line: &str) -> Result<u32> {
     // drop everything Zed set for the command, such as the proxy variables. PSEC
     // still replaces `TEMP`, `TMP` and `LOCALAPPDATA` with the sandbox's own.
     let environment_block = unsafe { GetEnvironmentStringsW() };
+    let current_directory = current_directory.map(|directory| {
+        directory
+            .as_os_str()
+            .encode_wide()
+            .chain([0])
+            .collect::<Vec<u16>>()
+    });
+    let current_directory_ptr = current_directory
+        .as_deref()
+        .map_or(PCWSTR::null(), |directory| PCWSTR(directory.as_ptr()));
     let created = unsafe {
         CreateProcessW(
             PCWSTR::null(),
@@ -446,7 +473,7 @@ fn run_launcher(command_line: &str) -> Result<u32> {
             !inherited_handles.is_empty(),
             creation_flags | CREATE_UNICODE_ENVIRONMENT,
             Some(environment_block.0.cast_const().cast()),
-            PCWSTR::null(),
+            current_directory_ptr,
             &startup_info.StartupInfo,
             &mut process_information,
         )
@@ -561,9 +588,26 @@ fn current_job_limits() -> Option<u32> {
     Some(limits.BasicLimitInformation.LimitFlags.0)
 }
 
-fn fixed_drive_roots() -> Vec<PathBuf> {
+#[derive(Clone)]
+struct FixedDriveRoots {
+    supported: Vec<PathBuf>,
+    unsupported: Vec<PathBuf>,
+}
+
+fn fixed_drive_roots() -> FixedDriveRoots {
+    static CACHE: Mutex<Option<(u32, FixedDriveRoots)>> = Mutex::new(None);
     let drives = unsafe { GetLogicalDrives() };
-    (0..26u8)
+    let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some((cached_drives, cached_roots)) = cache.as_ref()
+        && *cached_drives == drives
+    {
+        return cached_roots.clone();
+    }
+
+    let psec_available = check_version_supported().is_ok();
+    let mut supported = Vec::new();
+    let mut unsupported = Vec::new();
+    for root in (0..26u8)
         .filter(|index| drives & (1 << index) != 0)
         .map(|index| format!("{}:\\", char::from(b'A' + index)))
         .filter(|root| {
@@ -571,7 +615,41 @@ fn fixed_drive_roots() -> Vec<PathBuf> {
             unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) == DRIVE_FIXED }
         })
         .map(PathBuf::from)
-        .collect()
+    {
+        if !psec_available || psec_supports_root(&root) {
+            supported.push(root);
+        } else {
+            unsupported.push(root);
+        }
+    }
+    let roots = FixedDriveRoots {
+        supported,
+        unsupported,
+    };
+    *cache = Some((drives, roots.clone()));
+    roots
+}
+
+fn psec_supports_root(root: &Path) -> bool {
+    let paths = PolicyPaths {
+        read_only: vec![root.to_path_buf()],
+        ..PolicyPaths::default()
+    };
+    let Ok(spec) = encode_spec(&paths, NetworkAccess::None) else {
+        return true;
+    };
+    match SecurityEnvironment::create_raw(&spec) {
+        Ok(Ok(_environment)) => true,
+        Ok(Err(error)) if error.code() == ERROR_INVALID_DRIVE.to_hresult() => {
+            log::warn!(
+                "[sandbox] skipping fixed drive {} because PSEC rejected it ({error}); \
+                 if this is a Dev Drive, allow the `bfs` minifilter with `fsutil devdrv setFiltersAllowed`",
+                root.display()
+            );
+            false
+        }
+        Ok(Err(_)) | Err(_) => true,
+    }
 }
 
 fn top_level_directories(root: &Path) -> Vec<PathBuf> {
@@ -703,13 +781,28 @@ struct SecurityEnvironment(HANDLE);
 
 impl SecurityEnvironment {
     fn create(spec: &[u8]) -> Result<Self> {
+        match Self::create_raw(spec)? {
+            Ok(environment) => Ok(environment),
+            Err(error) if error.code() == ERROR_INVALID_DRIVE.to_hresult() => {
+                Err(anyhow::Error::from(error)).context(
+                    "CreateProcessSecurityEnvironment failed: a path in the sandbox policy \
+                     is on a drive unsupported by Process Security Environment \
+                     (for example, a Dev Drive without the `bfs` minifilter attached)",
+                )
+            }
+            Err(error) => {
+                Err(anyhow::Error::from(error)).context("CreateProcessSecurityEnvironment failed")
+            }
+        }
+    }
+
+    fn create_raw(spec: &[u8]) -> Result<windows_core::Result<Self>> {
         const TERMINATE_ON_CLOSE: u32 = 1;
         let size = u32::try_from(spec.len()).context("sandbox policy is too large")?;
         let mut handle = HANDLE::default();
-        unsafe { (exports()?.create)(spec.as_ptr().cast(), size, TERMINATE_ON_CLOSE, &mut handle) }
-            .ok()
-            .context("CreateProcessSecurityEnvironment failed")?;
-        Ok(Self(handle))
+        let create = exports()?.create;
+        let status = unsafe { create(spec.as_ptr().cast(), size, TERMINATE_ON_CLOSE, &mut handle) };
+        Ok(status.ok().map(|()| Self(handle)))
     }
 }
 
@@ -736,7 +829,9 @@ mod tests {
             "zed.exe {LAUNCHER_FLAG} {} cmd.exe /c {script}",
             URL_SAFE_NO_PAD.encode(spec)
         );
-        Some(run_launcher(&command_line).expect("launcher failed"))
+        let roots = fixed_drive_roots();
+        let current_directory = roots.supported.first().map(PathBuf::as_path);
+        Some(run_launcher_in(&command_line, current_directory).expect("launcher failed"))
     }
 
     fn fs_setup(
